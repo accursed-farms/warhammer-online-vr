@@ -148,7 +148,9 @@ Two more lines come with it. The numbers cover the time since the previous repor
 - `time-outs`: waits that gave up after 100 ms.
 - `GPU not finished with the previous frame at hand-off: X of Y frames`: how many frames were handed to SteamVR while
   the card was still drawing the frame before.
-- `GPU finish lag`: the time from the mod marking the end of a frame to the card reporting it finished.
+- `GPU finish lag`: the time from the mod marking the end of a frame to the mod seeing the card report it finished.
+  With `off` and `frame` the mod looks once per frame, so a healthy value is about one frame (11 ms at 90 Hz) and what
+  matters is whether it climbs above that. With `strict` the mod waits on the spot, so the number is the real time.
 - `frames not measured`: the mod keeps four markers in flight. When all four are still waiting for the card, it skips
   measuring that frame, which itself means the card was several frames behind.
 - `explicit timing data ok/err`: the SteamVR timing calls. `err` should be 0.
