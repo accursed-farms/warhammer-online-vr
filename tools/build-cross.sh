@@ -12,7 +12,7 @@ elif command -v uvx >/dev/null 2>&1; then ZIG=(uvx --from ziglang python -m zigl
 else echo "need zig (or uv: https://docs.astral.sh/uv/)" >&2; exit 1; fi
 
 CXX="${CXX:-c++}"
-for t in vrmath_test shaderscan_test hookutil_test settings_test; do
+for t in vrmath_test shaderscan_test hookutil_test settings_test vksync_test; do
   "$CXX" -std=c++17 -O1 -o "$out/$t" "tests/$t.cpp"
   "$out/$t" > "$out/$t.log" || { cat "$out/$t.log"; echo "$t FAILED" >&2; exit 1; }
   tail -n 1 "$out/$t.log"
