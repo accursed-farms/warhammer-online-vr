@@ -32,6 +32,12 @@
 ;   The eye pictures then go to SteamVR as Vulkan images, no copy at all. Start SteamVR BEFORE the game.
 ;   auto = use it when DXVK is detected, fall back to the CPU path by itself.   off = never.
 ;vk_path=auto
+; vk_sync: DXVK only. What the mod waits for on the graphics card before it hands a frame to SteamVR (see docs/DXVK.md).
+;   frame  = (default) the card must have finished the previous frame. At most one frame of GPU work is ever queued.
+;   strict = the card must have finished this frame itself.
+;   off    = no waiting, as in release 2026.11.23 (the log still measures).
+;   If the picture twitches when you turn your head, try strict. docs/DXVK.md says how to compare them and what to send.
+;vk_sync=frame
 ; lazy_state: experimental CPU saving. After each right-eye copy of a world draw the mod normally puts the game's
 ;   viewport and shader constants back at once (several D3D calls per object). on = only when something needs them,
 ;   and not at all when the game overwrites them anyway. Compare the PERF lines with it off and on; report odd visuals.
