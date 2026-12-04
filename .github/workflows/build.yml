@@ -25,11 +25,12 @@ jobs:
           DXVK_SHA256: "40565b4a724aadc4433fa4e010b4b23916d9b1f1baeee64e17186db94f54e608"
         run: |
           $ErrorActionPreference = "Stop"
-          New-Item -ItemType Directory -Force dist, dist/WARVR-docs, dist/WARVR-docs/licenses | Out-Null
+          New-Item -ItemType Directory -Force dist, dist/WARVR-docs, dist/WARVR-docs/licenses, dist/WARVR-docs/extras | Out-Null
           Copy-Item build/Release/dinput8.dll, build/Release/WARVRConfig.exe, build/Release/openvr_api.dll dist/
           Copy-Item "extras/ai-generated WARVR.ini.example" dist/WARVR.ini.example
           Copy-Item README.md dist/WARVR-README.md
-          Copy-Item docs/*.md, extras/server-time-of-day.patch dist/WARVR-docs/
+          Copy-Item docs/*.md dist/WARVR-docs/
+          Copy-Item "extras/server emulator instructions.txt", extras/visualstudio_install.png, extras/ProjectWAR_GM_Command_Reference.md, extras/incremental.ps1, extras/server-time-of-day.patch dist/WARVR-docs/extras/
           Copy-Item third_party/openvr/LICENSE dist/WARVR-docs/licenses/OpenVR-LICENSE.txt
           $tgz = "dxvk-$env:DXVK_VERSION.tar.gz"
           Invoke-WebRequest "https://github.com/doitsujin/dxvk/releases/download/v$env:DXVK_VERSION/$tgz" -OutFile $tgz
