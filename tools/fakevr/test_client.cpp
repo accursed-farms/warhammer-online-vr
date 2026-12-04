@@ -315,6 +315,96 @@ int main()
         pShutdown();
     }
 
+    // ---------------------------------------------------------------------------------- explicit timing order, GetFrameTimings
+    // Vulkan dummy handles only (no D3D11 device needed). One frame of each kind, then the counters in the summary.
+    {
+        EVRInitError e = EVRInitError_VRInitError_None;
+        pInit(&e, EVRApplicationType_VRApplication_Scene);
+        comp = reinterpret_cast<VR_IVRCompositor_FnTable*>(GetTable(IVRCompositor_Version, nullptr));
+        Check(e == EVRInitError_VRInitError_None && comp != nullptr, "order session: VR_InitInternal(Scene) -> %d", (int)e);
+        if (!comp) { printf("RESULT: FAIL (no compositor table in the order session)\n"); return 1; }
+        int dummy[4];
+        VRVulkanTextureData_t v{};
+        v.m_nImage = 0x99; v.m_pDevice = (VkDevice_T*)&dummy[0]; v.m_pPhysicalDevice = (VkPhysicalDevice_T*)&dummy[1];
+        v.m_pInstance = (VkInstance_T*)&dummy[2]; v.m_pQueue = (VkQueue_T*)&dummy[3]; v.m_nWidth = 64; v.m_nHeight = 64; v.m_nFormat = 37; v.m_nSampleCount = 1;
+        Texture_t tv{&v, ETextureType_TextureType_Vulkan, EColorSpace_ColorSpace_Auto};
+        VRTextureBounds_t full{0.f, 0.f, 1.f, 1.f};
+        TrackedDevicePose_t p[k_unMaxTrackedDeviceCount];
+        auto submitBoth = [&] { comp->Submit(EVREye_Eye_Left, &tv, &full, EVRSubmitFlags_Submit_Default); comp->Submit(EVREye_Eye_Right, &tv, &full, EVRSubmitFlags_Submit_Default); };
+
+        Compositor_FrameTiming ft[8]; memset(ft, 0, sizeof(ft)); ft[0].m_nSize = sizeof(Compositor_FrameTiming);
+        Check(comp->GetFrameTimings(ft, 8) == 0, "GetFrameTimings before any frame -> 0");
+        EVRCompositorError te = comp->SubmitExplicitTimingData();
+        Check(te == EVRCompositorError_VRCompositorError_RequestFailed, "SubmitExplicitTimingData without explicit timing mode -> %d (RequestFailed 1)", (int)te);
+        comp->SetExplicitTimingMode(EVRCompositorTimingMode_VRCompositorTimingMode_Explicit_ApplicationPerformsPostPresentHandoff);
+        // frame 1: right order
+        comp->WaitGetPoses(p, k_unMaxTrackedDeviceCount, nullptr, 0);
+        te = comp->SubmitExplicitTimingData();
+        Check(te == EVRCompositorError_VRCompositorError_None, "explicit mode: WaitGetPoses -> SubmitExplicitTimingData -> %d (None)", (int)te);
+        submitBoth(); comp->PostPresentHandoff();
+        // frame 2: missing, and a slow frame (about 3 display slots)
+        comp->WaitGetPoses(p, k_unMaxTrackedDeviceCount, nullptr, 0);
+        submitBoth(); comp->PostPresentHandoff();
+        Sleep(30);
+        // frame 3: called twice
+        comp->WaitGetPoses(p, k_unMaxTrackedDeviceCount, nullptr, 0);
+        comp->SubmitExplicitTimingData(); comp->SubmitExplicitTimingData();
+        submitBoth(); comp->PostPresentHandoff();
+        // frame 4: once before and once after the submits
+        comp->WaitGetPoses(p, k_unMaxTrackedDeviceCount, nullptr, 0);
+        comp->SubmitExplicitTimingData(); submitBoth(); comp->SubmitExplicitTimingData(); comp->PostPresentHandoff();
+        // frame 5: right order again (stays open: not in the timing history yet)
+        comp->WaitGetPoses(p, k_unMaxTrackedDeviceCount, nullptr, 0);
+        comp->SubmitExplicitTimingData(); submitBoth(); comp->PostPresentHandoff();
+
+        memset(ft, 0, sizeof(ft)); ft[0].m_nSize = sizeof(Compositor_FrameTiming);
+        uint32_t n = comp->GetFrameTimings(ft, 8);
+        Info("GetFrameTimings(8): %u entries", n);
+        for (uint32_t i = 0; i < n; ++i)
+            Info("  frame %u: presents=%u interval=%.2f ms t=%.4f s size=%u preGpu=%.2f totalGpu=%.2f", ft[i].m_nFrameIndex, ft[i].m_nNumFramePresents,
+                 ft[i].m_flClientFrameIntervalMs, ft[i].m_flSystemTimeInSeconds, ft[i].m_nSize, ft[i].m_flPreSubmitGpuMs, ft[i].m_flTotalRenderGpuMs);
+        bool order = n == 4, sizes = true, gpu0 = true, ivOk = true;
+        for (uint32_t i = 0; i < n; ++i) {
+            if (ft[i].m_nFrameIndex != i + 1) order = false;
+            if (ft[i].m_nSize != sizeof(Compositor_FrameTiming)) sizes = false;
+            if (ft[i].m_flPreSubmitGpuMs != 0.f || ft[i].m_flTotalRenderGpuMs != 0.f || ft[i].m_nNumMisPresented || ft[i].m_nNumDroppedFrames) gpu0 = false;
+            if (!(ft[i].m_flClientFrameIntervalMs > 0.f) || ft[i].m_nNumFramePresents < 1) ivOk = false;
+        }
+        Check(order && sizes && gpu0 && ivOk, "GetFrameTimings: the 4 finished frames, oldest first (index 1..4), m_nSize kept, presents >= 1, interval > 0, GPU times 0");
+        Check(n == 4 && ft[1].m_nNumFramePresents >= 3 && ft[1].m_flClientFrameIntervalMs >= 29.f, "GetFrameTimings: the 30 ms frame shows on %u display slots (>= 3), interval %.1f ms",
+              n == 4 ? ft[1].m_nNumFramePresents : 0u, n == 4 ? ft[1].m_flClientFrameIntervalMs : 0.f);
+        memset(ft, 0, sizeof(ft)); ft[0].m_nSize = sizeof(Compositor_FrameTiming);
+        n = comp->GetFrameTimings(ft, 2);
+        Check(n == 2 && ft[0].m_nFrameIndex == 3 && ft[1].m_nFrameIndex == 4, "GetFrameTimings(2): the newest two finished frames (got %u: %u, %u)", n, ft[0].m_nFrameIndex, ft[1].m_nFrameIndex);
+        memset(ft, 0, sizeof(ft));
+        Check(comp->GetFrameTimings(ft, 8) == 0, "GetFrameTimings with m_nSize=0 -> 0");
+        {   // a smaller m_nSize is both the stride and how much of each entry is written
+            const uint32_t small = (uint32_t)offsetof(Compositor_FrameTiming, m_flPreSubmitGpuMs);
+            unsigned char raw[sizeof(Compositor_FrameTiming) * 2];
+            memset(raw, 0xCD, sizeof(raw)); memcpy(raw, &small, 4);
+            n = comp->GetFrameTimings(reinterpret_cast<Compositor_FrameTiming*>(raw), 2);
+            bool untouched = true;
+            for (size_t k = 2 * small; k < sizeof(raw); ++k) if (raw[k] != 0xCD) untouched = false;
+            uint32_t idx0 = 0, idx1 = 0, sz1 = 0;
+            memcpy(&idx0, raw + offsetof(Compositor_FrameTiming, m_nFrameIndex), 4);
+            memcpy(&idx1, raw + small + offsetof(Compositor_FrameTiming, m_nFrameIndex), 4);
+            memcpy(&sz1, raw + small, 4);
+            Check(n == 2 && idx0 == 3 && idx1 == 4 && sz1 == small && untouched, "GetFrameTimings honours m_nSize=%u (stride and bytes written)", small);
+        }
+        pShutdown();
+        std::string log = ReadFile(PathIn("fakevr.log"));
+        Check(log.find("summary: explicit timing: calls=7 missing=1 extra=2 not-in-explicit-mode=1") != std::string::npos,
+              "fakevr.log order counters: calls=7 missing=1 extra=2 not-in-explicit-mode=1");
+        int orderLines = 0;
+        for (size_t q = 0; (q = log.find("ORDER: ", q)) != std::string::npos; ++q) ++orderLines;
+        Check(orderLines == 4, "fakevr.log has one ORDER line per problem (%d, expect 4)", orderLines);
+        for (size_t q = 0; (q = log.find("ORDER: ", q)) != std::string::npos; ) {
+            size_t le = log.find('\n', q);
+            printf("  log> %s\n", log.substr(q, le - q).c_str());
+            q = le;
+        }
+    }
+
     // ---------------------------------------------------------------------------------- main run
     const UINT W = 640, H = 720;
     const int kFrames = 300, kDumpEvery = 25;
@@ -425,6 +515,8 @@ int main()
     for (int i = 0; i < kFrames; ++i) {
         EVRCompositorError ce = comp->WaitGetPoses(poses, k_unMaxTrackedDeviceCount, nullptr, 0);
         if (!Q(ce == EVRCompositorError_VRCompositorError_None, "i=%d WaitGetPoses -> %d", i, (int)ce)) ++waitErr;
+        ce = comp->SubmitExplicitTimingData();                  // as WARVR's Vulkan path: after every WaitGetPoses
+        Q(ce == EVRCompositorError_VRCompositorError_None, "i=%d SubmitExplicitTimingData -> %d", i, (int)ce);
         const TrackedDevicePose_t& hp = poses[k_unTrackedDeviceIndex_Hmd];
         if (!Q(hp.bPoseIsValid && hp.bDeviceIsConnected && hp.eTrackingResult == ETrackingResult_TrackingResult_Running_OK && !poses[1].bPoseIsValid,
                "i=%d HMD pose invalid or device 1 valid", i)) ++poseBad;
@@ -459,6 +551,23 @@ int main()
     const double loopMs = QpcMs() - t0;
     Compositor_CumulativeStats s1; memset(&s1, 0, sizeof(s1));
     comp->GetCumulativeStats(&s1, sizeof(s1));
+    {   // fakevr keeps the newest 128 finished frames: 173..300 here (frame 301 is still open)
+        static Compositor_FrameTiming ft[256];
+        memset(ft, 0, sizeof(ft));
+        for (Compositor_FrameTiming& x : ft) x.m_nSize = sizeof(Compositor_FrameTiming);
+        const uint32_t n = comp->GetFrameTimings(ft, 256);
+        uint32_t repeated = 0, presents = 0; bool consecutive = true; double iv = 0;
+        for (uint32_t i = 0; i < n; ++i) {
+            if (ft[i].m_nNumFramePresents > 1) ++repeated;
+            presents += ft[i].m_nNumFramePresents; iv += ft[i].m_flClientFrameIntervalMs;
+            if (i && ft[i].m_nFrameIndex != ft[i - 1].m_nFrameIndex + 1) consecutive = false;
+        }
+        Info("GetFrameTimings(256) after the main run: %u entries, frames %u..%u, shown more than once: %u, display slots %u, avg interval %.2f ms",
+             n, n ? ft[0].m_nFrameIndex : 0u, n ? ft[n - 1].m_nFrameIndex : 0u, repeated, presents, n ? iv / n : 0.0);
+        Check(n == 128 && consecutive && ft[n - 1].m_nFrameIndex == (uint32_t)kFrames, "GetFrameTimings: newest 128 finished frames, consecutive, last = frame %d", kFrames);
+        Check(repeated >= 3, "GetFrameTimings: the slow frames among them (i=200, 250, 280) show on more than one display slot (%u frames)", repeated);
+        Check(n > 0 && iv / n > 9.0 && iv / n < 16.0, "GetFrameTimings: average client frame interval near 11.1 ms (%.2f)", n ? iv / n : 0.0);
+    }
 
     Check(waitErr == 0, "300 frames: every WaitGetPoses returned None (%d errors)", waitErr);
     Check(subErr == 0, "300 frames: every Submit pair returned None (%d errors) [%s]", subErr, haveTex ? "D3D11: separate on even, SBS+bounds on odd" : "Vulkan dummy handles (no D3D11)");
@@ -539,6 +648,9 @@ int main()
         Check(log.find(want) != std::string::npos, "fakevr.log summary has %s", want);
         snprintf(want, sizeof(want), "submits_ok=%d submit_errors=%d ", 2 * kFrames + 2, expectErrors);
         Check(log.find(want) != std::string::npos, "fakevr.log summary has %s", want);
+        snprintf(want, sizeof(want), "summary: explicit timing: calls=%d missing=0 extra=0 not-in-explicit-mode=0", kFrames);
+        Check(log.rfind(want) != std::string::npos && log.rfind(want) > log.rfind("=== fakevr session summary"), "main run in WARVR's order: %s", want);
+        Check(log.find("| explicit timing: calls=") != std::string::npos, "per-second stats lines carry the explicit timing totals");
         // Echo the last summary block.
         size_t sp = log.rfind("=== fakevr session summary");
         if (sp != std::string::npos) {

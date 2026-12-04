@@ -7,12 +7,23 @@
 // the VkImage behind a D3D9 surface plus the instance, device and queue, so the eye picture goes to SteamVR as a Vulkan
 // texture with no copy at all and no CPU involved.
 //
-// The submit sequence is the one Proton's vrclient uses for D3D11 games running on DXVK (vrclient_x64/vrcompositor_manual.c):
-//   transition the image to TRANSFER_SRC_OPTIMAL -> FlushRenderingCommands -> LockSubmissionQueue -> IVRCompositor::Submit
-//   (left and right half of the same image, via texture bounds) -> ReleaseSubmissionQueue -> transition back.
-// SteamVR uses the game's own Vulkan queue during Submit and PostPresentHandoff, so DXVK must not touch the queue at the
-// same time (the lock). With explicit timing mode "application performs PostPresentHandoff", WaitGetPoses does not use
-// the queue, so only PostPresentHandoff needs the lock as well (again as Proton does it).
+// Per frame, on the game's render thread inside the Present hook (WARVR.cpp):
+//   ... the game's draws ...
+//   [vk_sync] issue this frame's D3DQUERYTYPE_EVENT marker (vksync.h)
+//   transition the image to TRANSFER_SRC_OPTIMAL -> FlushRenderingCommands
+//   [vk_sync] wait, at most 100 ms, for the previous frame's marker (frame) or this frame's (strict)
+//   LockSubmissionQueue -> IVRCompositor::Submit (left and right half of one image, via texture bounds)
+//     -> ReleaseSubmissionQueue -> transition back                                                    (VRSubmitVulkan)
+//   LockSubmissionQueue -> PostPresentHandoff -> ReleaseSubmissionQueue                                (VRAfterPresent)
+//   WaitGetPoses -> LockSubmissionQueue -> SubmitExplicitTimingData -> ReleaseSubmissionQueue         (VRAfterPresent,
+//     for the next frame, before its first queue submit)
+// SteamVR uses the game's own Vulkan queue during Submit, SubmitExplicitTimingData and PostPresentHandoff, so DXVK must
+// not touch the queue at the same time (the lock), and no D3D9 call may be made while it is held. The lock placement and
+// the timing data after WaitGetPoses follow Proton's vrclient for D3D11 games on DXVK (vrclient_x64/vrcompositor_manual.c);
+// in explicit timing mode "application performs PostPresentHandoff" WaitGetPoses itself does not use the queue.
+// Until vk_sync, this path skipped SubmitExplicitTimingData, which explicit timing mode requires once per frame, and
+// nothing made the game wait for the card: FlushRenderingCommands and the lock only wait for DXVK's CPU-side queues, and
+// the game's real Present (where DXVK normally holds a game back) is not called in VR. The vk_sync markers are that wait.
 //
 // Requirements, all checked at runtime with a log line when one is missing:
 //  * openvr_api.dll must already be loaded when DXVK creates its Vulkan instance (inside Direct3DCreate9): DXVK asks

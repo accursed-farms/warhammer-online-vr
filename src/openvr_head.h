@@ -20,9 +20,18 @@
 #if defined(__GNUC__)
 #pragma GCC diagnostic pop
 #endif
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include "vrmath.h"
+
+// openvr_capi.h declares Compositor_FrameTiming without a #pragma pack, so on Windows it gets the default packing, the
+// same as the pack(8) of Valve's C++ header: the double sits at offset 24 and the struct is 192 bytes (4 bytes of tail
+// padding). FrameTimings() indexes an array of them and SteamVR steps through it by m_nSize, so both must agree.
+#if defined(_WIN32) && !defined(_WIN64)
+static_assert(offsetof(Compositor_FrameTiming, m_flSystemTimeInSeconds) == 24, "Compositor_FrameTiming layout differs from SteamVR's");
+static_assert(sizeof(Compositor_FrameTiming) == 192, "Compositor_FrameTiming size differs from SteamVR's (Win32: 192 bytes)");
+#endif
 
 class OpenVRHead {
 public:
@@ -141,7 +150,24 @@ public:
     }
     // Vulkan submitters: with "application performs PostPresentHandoff", WaitGetPoses stops touching the app's queue.
     void SetExplicitTiming(EVRCompositorTimingMode m) { if (comp_ && comp_->SetExplicitTimingMode) comp_->SetExplicitTimingMode(m); }
+    // The second half of explicit timing mode: OpenVR requires it once per frame, before the frame's first queue submit
+    // (it writes the GPU timestamp the compositor measures the app's frame from). It submits to the app's Vulkan queue,
+    // so the caller holds DXVK's queue lock. RequestFailed when explicit timing mode is not set.
+    EVRCompositorError SubmitExplicitTimingData()
+    {
+        if (comp_ && comp_->SubmitExplicitTimingData) return comp_->SubmitExplicitTimingData();
+        return EVRCompositorError_VRCompositorError_RequestFailed;
+    }
     void PostPresentHandoff() { if (comp_) comp_->PostPresentHandoff(); }
+    // SteamVR's per-frame timing history, oldest first (up to n entries). m_nSize is set on every element before the
+    // call. Returns how many entries were filled; 0 when there is no compositor or no history.
+    uint32_t FrameTimings(Compositor_FrameTiming* out, uint32_t n)
+    {
+        if (!comp_ || !comp_->GetFrameTimings || !out || !n) return 0;
+        for (uint32_t i = 0; i < n; ++i) { std::memset(&out[i], 0, sizeof(out[i])); out[i].m_nSize = (uint32_t)sizeof(Compositor_FrameTiming); }
+        const uint32_t got = comp_->GetFrameTimings(out, n);
+        return got < n ? got : n;
+    }
 
     void Shutdown()
     {

@@ -52,6 +52,7 @@
 #include "vrdisplay.h"
 #include "gpupath.h"
 #include "vkpath.h"
+#include "vksync.h"
 #if defined(__GNUC__)
 #pragma GCC target("sse2")
 #endif
@@ -64,7 +65,7 @@ static std::atomic<bool> g_running{true};
 static FILE* g_log = nullptr;
 
 // ---- performance counters: only measured while the log is open (log=on), so they cost nothing otherwise ----
-enum { PF_FRAME, PF_STEREO, PF_ISSUE, PF_SCAN, PF_BEFORE, PF_WAIT, PF_STATE, PF_COUNT };
+enum { PF_FRAME, PF_STEREO, PF_ISSUE, PF_SCAN, PF_BEFORE, PF_WAIT, PF_STATE, PF_VKWAIT, PF_COUNT };
 static int64_t g_pf[PF_COUNT] = {};
 static unsigned g_pfFrames = 0;
 static inline int64_t PerfTick() { LARGE_INTEGER t; QueryPerformanceCounter(&t); return t.QuadPart; }
@@ -345,6 +346,13 @@ static vkp::Handoff g_vk;
 static bool g_vkActive = false;                  // the last frame went to SteamVR as a Vulkan image
 static unsigned g_vkFrames = 0, g_vkFails = 0, g_vkSubmitErrStreak = 0;
 static const char* g_vkWhy = "";
+// vk_sync (vksync.h): makes the DXVK hand-off wait for the graphics card, and measures whether it has to.
+static vks::Sync g_vkSync;                          // INI vk_sync=frame|strict|off (mode) and this period's statistics
+static IDirect3DQuery9* g_vkQ[vks::kSlots] = {};    // D3DQUERYTYPE_EVENT end-of-frame markers, created on the first hand-off that needs them
+static bool g_vkQTried = false, g_vkQOk = false;
+static unsigned g_vkTimingOk = 0, g_vkTimingErr = 0;   // SubmitExplicitTimingData results this period
+static Compositor_FrameTiming g_vrTimings[256];     // SteamVR's frame timing history, fetched once per log period (log=on)
+static vks::TimingCursor g_vrTimingCursor;
 static bool g_redirect = false;                  // the game's main render target is replaced by our own VR-sized one
 static IDirect3DSurface9 *g_vrRT = nullptr, *g_vrDS = nullptr, *g_bbSurf = nullptr, *g_autoDS = nullptr;
 static UINT g_logW = 0, g_logH = 0;              // the size the GAME believes its screen is
@@ -2451,8 +2459,49 @@ static void VRPrepareMainTarget(IDirect3DDevice9* dev)
     g_origSetViewport(dev, &g_devVP);
 }
 
+// vk_sync markers. Released wherever the VK path's own texture is (VR stop, device reset, the switch to the CPU path).
+static void VkSyncRelease()
+{
+    for (int i = 0; i < vks::kSlots; ++i) if (g_vkQ[i]) { g_vkQ[i]->Release(); g_vkQ[i] = nullptr; }
+    g_vkQTried = g_vkQOk = false;
+    g_vkSync.ResetRing();
+}
+
+// Created once per VR session. If DXVK refuses, vk_sync runs as off without measuring (log line VK SYNC: mode=unavailable).
+static bool VkSyncQueries(IDirect3DDevice9* dev)
+{
+    if (g_vkQTried) return g_vkQOk;
+    g_vkQTried = true; g_vkQOk = true;
+    HRESULT hr = S_OK;
+    for (int i = 0; i < vks::kSlots && g_vkQOk; ++i)
+        if (FAILED(hr = dev->CreateQuery(D3DQUERYTYPE_EVENT, &g_vkQ[i])) || !g_vkQ[i]) g_vkQOk = false;
+    if (!g_vkQOk) {
+        for (int i = 0; i < vks::kSlots; ++i) if (g_vkQ[i]) { g_vkQ[i]->Release(); g_vkQ[i] = nullptr; }
+        static bool logged = false;
+        if (!logged) { logged = true; Log("VK sync: CreateQuery(D3DQUERYTYPE_EVENT) failed hr=0x%08lX -> running as vk_sync=off, without measuring\n", (unsigned long)hr); }
+    }
+    return g_vkQOk;
+}
+
+// No D3DGETDATA_FLUSH: FlushRenderingCommands has already submitted every marker that is polled. With the flag DXVK would
+// count each S_FALSE as a stall and, after 16 of them, flush on every later Issue of that query (d3d9_query.h NotifyStall).
+static vks::Poll VkSyncPoll(int s)
+{
+    const HRESULT hr = g_vkQ[s]->GetData(nullptr, 0, 0);
+    if (hr == S_OK) return vks::Poll::Done;
+    if (hr == S_FALSE) return vks::Poll::Pending;
+    static bool logged = false;
+    if (!logged) { logged = true; Log("VK sync: GetData on an event query returned 0x%08lX; that marker is dropped (further errors only counted)\n", (unsigned long)hr); }
+    return vks::Poll::Error;
+}
+static bool VkSyncIssue(int s) { return SUCCEEDED(g_vkQ[s]->Issue(D3DISSUE_END)); }
+static void VkSyncYield() { Sleep(0); }
+
 // DXVK hand-off: submit this frame's side-by-side picture to SteamVR as one Vulkan image (left/right half via bounds).
-// Same sequence as Proton's vrclient for D3D11-on-DXVK games. Returns false (and the caller falls back) if it cannot.
+// Sequence (full frame in vkpath.h): vk_sync marker -> transition -> FlushRenderingCommands -> vk_sync wait (bounded) ->
+// LockSubmissionQueue -> Submit x2 -> ReleaseSubmissionQueue -> transition back. All D3D9 calls (queries included) come
+// before the lock. SubmitExplicitTimingData is not here: it runs after WaitGetPoses in VRAfterPresent, as in Proton.
+// Returns false (and the caller falls back) if it cannot.
 static bool VRSubmitVulkan(IDirect3DDevice9* dev, EVRCompositorError* e0, EVRCompositorError* e1)
 {
     VRPrepareMainTarget(dev);                 // alpha = 1 over the picture, and the main target bound
@@ -2473,9 +2522,18 @@ static bool VRSubmitVulkan(IDirect3DDevice9* dev, EVRCompositorError* e0, EVRCom
         g_vk.explicitTimingSet = true;
         Log("VK path: explicit timing mode set (WaitGetPoses no longer uses DXVK's queue; PostPresentHandoff runs under the queue lock)\n");
     }
+    // vk_sync: mark the end of this frame's GPU work. vk_sync=off without log=on issues no query at all.
+    const bool measure = g_log != nullptr;
+    const bool sync = g_vkSync.NeedsQueries(measure) && VkSyncQueries(dev);
+    if (sync) g_vkSync.BeforeFlush(measure, PerfTick(), VkSyncIssue, VkSyncPoll);
     const vkp::VkImageSubresourceRange range = { vkp::ASPECT_COLOR, 0, f.mips, 0, f.layers };
     g_vk.dev->TransitionTextureLayout(f.tex, &range, f.layout, vkp::LAYOUT_TRANSFER_SRC_OPTIMAL);
     g_vk.dev->FlushRenderingCommands();
+    if (sync) {                               // the wait vk_sync asks for: D3D9 calls, so before the queue lock; 100 ms at most
+        static const int64_t kLimit = [] { LARGE_INTEGER q; QueryPerformanceFrequency(&q); return (int64_t)(q.QuadPart / 10); }();
+        const int64_t waited = g_vkSync.WaitAndCheck(measure, VkSyncPoll, PerfTick, VkSyncYield, kLimit);
+        if (g_log) g_pf[PF_VKWAIT] += waited;
+    }
     g_vk.dev->LockSubmissionQueue();          // no D3D9 calls from here until ReleaseSubmissionQueue
     VRVulkanTextureData_t vd{};
     vd.m_nImage = f.image;
@@ -2505,7 +2563,7 @@ static void VRStop(IDirect3DDevice9* dev, const char* why)
     g_vrHaveEye[0] = g_vrHaveEye[1] = false;
     VRReleaseCapture();
     gpu::ReleaseEyes();
-    g_vk.ReleaseCopy(); g_vk.explicitTimingSet = false; g_vkActive = false;
+    g_vk.ReleaseCopy(); VkSyncRelease(); g_vk.explicitTimingSet = false; g_vkActive = false;
     VRRedirectEnd(dev);
     g_vrDisplay.Shutdown();
     g_vr.Shutdown();
@@ -2684,7 +2742,7 @@ static void VRBeforePresent(IDirect3DDevice9* dev)
         }
         if (vkDone && (e0 || e1)) {
             if (++g_vkSubmitErrStreak >= 5) {           // SteamVR refuses the Vulkan images (e.g. missing extensions): use the CPU path
-                g_vkPathWanted = false; g_vkActive = false; g_vk.ReleaseCopy();
+                g_vkPathWanted = false; g_vkActive = false; g_vk.ReleaseCopy(); VkSyncRelease();
                 Log("VK path: SteamVR rejected the Vulkan eye images 5 times in a row (err=%d/%d) -> switching to the CPU path for this session. "
                     "Usual cause: SteamVR was not running when the game started, so DXVK could not enable the Vulkan extensions SteamVR needs.\n", (int)e0, (int)e1);
             }
@@ -2728,6 +2786,17 @@ static void VRAfterPresent()
         OpenVRHead::Pose pose;
         EVRCompositorError e = g_vr.WaitPoses(&pose);
         if (g_log) g_pf[PF_WAIT] += PerfTick() - tw;
+        if (g_vk.explicitTimingSet && g_vk.Attached()) {
+            // Explicit timing mode needs this once per frame before the frame's first queue submit; it submits to DXVK's
+            // queue, hence the lock (as Proton does it). Also on frames where the Vulkan submit fell back: the compositor
+            // stays in explicit mode once it is set.
+            g_vk.dev->LockSubmissionQueue();
+            const EVRCompositorError te = g_vr.SubmitExplicitTimingData();
+            g_vk.dev->ReleaseSubmissionQueue();
+            if (te == EVRCompositorError_VRCompositorError_None) ++g_vkTimingOk; else ++g_vkTimingErr;
+            static bool logged = false;
+            if (!logged) { logged = true; Log("VK path: SubmitExplicitTimingData -> err=%d (called after every WaitGetPoses, under the queue lock)\n", (int)te); }
+        }
         if (e == EVRCompositorError_VRCompositorError_None && pose.valid) {
             // A tracking-space reset (or putting the headset on after VR started with it on the desk) shows up as a
             // jump; without recentering the view would point away from everything the game drew.
@@ -2840,9 +2909,9 @@ static HRESULT WINAPI HookPresent(IDirect3DDevice9* self, const RECT* a, const R
         if (g_log && g_pfFrames) {
             static const double qf = []{ LARGE_INTEGER f; QueryPerformanceFrequency(&f); return (double)f.QuadPart; }();
             const double k = 1000.0 / qf / (double)g_pfFrames;
-            const double frame = g_pf[PF_FRAME] * k, wait = g_pf[PF_WAIT] * k, gwait = (double)gpu::g_s.waitTicks * k;
-            Log("   PERF (ms per frame, %u frames): frame %.2f = %.1f fps | game thread busy %.2f (frame minus WaitGetPoses %.2f minus GPU wait %.2f) | duplicated draws %.2f [D3D draw calls %.2f, constant scanning %.2f, other %.2f] | VRBeforePresent %.2f\n",
-                g_pfFrames, frame, frame > 0 ? 1000.0 / frame : 0.0, frame - wait - gwait, wait, gwait,
+            const double frame = g_pf[PF_FRAME] * k, wait = g_pf[PF_WAIT] * k, gwait = (double)gpu::g_s.waitTicks * k, vwait = g_pf[PF_VKWAIT] * k;
+            Log("   PERF (ms per frame, %u frames): frame %.2f = %.1f fps | game thread busy %.2f (frame minus WaitGetPoses %.2f minus GPU wait %.2f minus vk_sync wait %.2f) | duplicated draws %.2f [D3D draw calls %.2f, constant scanning %.2f, other %.2f] | VRBeforePresent %.2f\n",
+                g_pfFrames, frame, frame > 0 ? 1000.0 / frame : 0.0, frame - wait - gwait - vwait, wait, gwait, vwait,
                 g_pf[PF_STEREO] * k, g_pf[PF_ISSUE] * k, g_pf[PF_SCAN] * k, (g_pf[PF_STEREO] - g_pf[PF_ISSUE] - g_pf[PF_SCAN]) * k, g_pf[PF_BEFORE] * k);
             Log("   PERF state calls: %.0f per frame (SetTexture, SetRenderState, vertex/pixel constants), about %.2f ms per frame inside dgVoodoo | shaders analysed VS=%u (refused %u) PS=%u (refused %u) | patches skipped as unused: %.0f per frame\n",
                 (double)g_stateCallsTotal / g_pfFrames, g_pf[PF_STATE] * k, g_shaderAnalysed[0], g_shaderRefused[0], g_shaderAnalysed[1], g_shaderRefused[1], (double)g_patchesSkipped / g_pfFrames);
@@ -2871,6 +2940,15 @@ static HRESULT WINAPI HookPresent(IDirect3DDevice9* self, const RECT* a, const R
         if (g_isDxvk) Log("   VK PATH (DXVK): wanted=%d attached=%d active=%d frames=%u fallbacks=%u (last reason: %s)\n",
             g_vkPathWanted ? 1 : 0, g_vk.Attached() ? 1 : 0, g_vkActive ? 1 : 0, g_vkFrames, g_vkFails, g_vkWhy);
         g_vkFrames = g_vkFails = 0;
+        if (g_isDxvk) {
+            const vks::Stats& vs = g_vkSync.st;
+            Log("   VK SYNC: mode=%s | waited %.2f ms per frame (worst %.2f) | time-outs=%u | GPU not finished with the previous frame at hand-off: %u of %u frames | GPU finish lag ms avg %.2f worst %.2f | frames not measured (all queries busy)=%u | explicit timing data ok=%u err=%u\n",
+                (g_vkQTried && !g_vkQOk) ? "unavailable" : vks::ModeName(g_vkSync.mode),
+                vs.frames ? PerfMs(vs.waitTicks) / (double)vs.frames : 0.0, PerfMs(vs.waitWorst), (unsigned)vs.timeouts,
+                (unsigned)vs.prevLate, (unsigned)vs.prevChecked, vs.lagN ? PerfMs(vs.lagSum) / (double)vs.lagN : 0.0, PerfMs(vs.lagWorst),
+                (unsigned)vs.notMeasured, g_vkTimingOk, g_vkTimingErr);
+        }
+        g_vkSync.st.Reset(); g_vkTimingOk = g_vkTimingErr = 0;
         if (g_tSamples) {
             const double n = (double)g_tSamples;
             Log("   VR capture stages (avg ms per eye): stretch=%.2f getRenderTargetData=%.2f lock=%.2f convert=%.2f upload=%.2f\n",
@@ -2893,6 +2971,16 @@ static HRESULT WINAPI HookPresent(IDirect3DDevice9* self, const RECT* a, const R
                         pres > 0 ? (cur.m_flSumCompositorGPUTimeMS - prev.m_flSumCompositorGPUTimeMS) / pres : 0.0);
                 }
                 prev = cur; havePrev = true;
+            }
+            if (g_log) {                                   // SteamVR's own per-frame numbers, frames not yet reported
+                const uint32_t n = g_vr.FrameTimings(g_vrTimings, (uint32_t)(sizeof(g_vrTimings) / sizeof(g_vrTimings[0])));
+                const vks::TimingSummary ts = vks::SummarizeTimings(g_vrTimings, n, &g_vrTimingCursor);
+                if (ts.frames) {
+                    const double fn = (double)ts.frames;
+                    Log("   SteamVR frame timing (%u frames): shown more than once=%u (worst %u times) | mis-presented=%u | dropped=%u | app GPU ms before submit avg %.2f worst %.2f | total render GPU ms avg %.2f worst %.2f | client frame interval ms avg %.2f worst %.2f | reprojection flags seen=0x%x\n",
+                        (unsigned)ts.frames, (unsigned)ts.repeated, (unsigned)ts.worstPresents, (unsigned)ts.misPresented, (unsigned)ts.dropped,
+                        ts.preSum / fn, ts.preWorst, ts.totalSum / fn, ts.totalWorst, ts.intervalSum / fn, ts.intervalWorst, (unsigned)ts.flags);
+                }
             }
         }
         Log("   STEREO: mode=%s duplicated world draws=%u (fixed-function %u) unmatched/skipped=%u projMismatch=%u | HUD draws=%u fill draws=%u\n",
@@ -2924,6 +3012,7 @@ static HRESULT WINAPI HookReset(IDirect3DDevice9* self, D3DPRESENT_PARAMETERS* p
     VRReleaseCapture();                       // default-pool surfaces must not survive a Reset; recreated lazily
     LazyForget();
     g_vk.ReleaseCopy();                       // default-pool texture: must be released before Reset
+    VkSyncRelease();                          // the vk_sync markers go with it; recreated on the next hand-off
     gpu::ReleaseEyes();                       // dgVoodoo keeps its D3D11 device across a Reset (phase 7b wrongly forgot it); a NEW device would arrive through the creation hook
     VRRedirectEnd(self);
     g_vsActive = g_psActive = false; g_curFVF = 0; g_havePendingView = false; g_haveOrigView = g_haveOrigProj = false; g_rtIsMain = true; g_haveGameVP = false; g_rightVersion = ~0u;
@@ -3195,6 +3284,7 @@ static void LoadHotkeyConfig()
         if (_stricmp(line, "vr_snapshot") == 0) { g_snapshotAt = (unsigned)atoi(val); const char* k = strchr(val, ','); g_snapshotCount = k ? (unsigned)atoi(k + 1) : 1; if (g_snapshotCount < 1) g_snapshotCount = 1; Log("WARVR.ini: vr_snapshot -> %u\n", g_snapshotAt); continue; }
         if (_stricmp(line, "auto_vr") == 0) { g_autoVr = _stricmp(val, "on") == 0 || _stricmp(val, "1") == 0; Log("WARVR.ini: auto_vr -> %s\n", g_autoVr ? "on" : "off"); continue; }
         if (_stricmp(line, "lazy_state") == 0) { g_lazyState = _stricmp(val, "on") == 0 || _stricmp(val, "1") == 0; Log("WARVR.ini: lazy_state -> %s\n", g_lazyState ? "on (experimental)" : "off"); continue; }
+        if (_stricmp(line, "vk_sync") == 0) { g_vkSync.mode = vks::ParseMode(val); Log("WARVR.ini: vk_sync -> %s\n", vks::ModeName(g_vkSync.mode)); continue; }
         if (_stricmp(line, "vk_path") == 0) { g_vkPathWanted = _stricmp(val, "off") != 0; Log("WARVR.ini: vk_path -> %s\n", g_vkPathWanted ? "auto" : "off"); continue; }
         if (_stricmp(line, "desktop_every") == 0) { g_desktopEvery = (unsigned)atoi(val); Log("WARVR.ini: desktop_every -> %u\n", g_desktopEvery); continue; }
         if (_stricmp(line, "draw_distance_flat") == 0) { g_drawDistFlat = !(_stricmp(val, "off") == 0 || _stricmp(val, "0") == 0); Log("WARVR.ini: draw_distance_flat -> %s\n", g_drawDistFlat ? "on (draw_distance also applies when VR is off)" : "off (VR only, the original behaviour)"); continue; }

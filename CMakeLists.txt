@@ -43,7 +43,7 @@ endif()
 
 # Pure-math unit tests: build and run on any platform.
 enable_testing()
-foreach(t vrmath_test shaderscan_test hookutil_test settings_test)
+foreach(t vrmath_test shaderscan_test hookutil_test settings_test vksync_test)
   add_executable(${t} tests/${t}.cpp)
   add_test(NAME ${t} COMMAND ${t})
 endforeach()
