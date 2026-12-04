@@ -2498,7 +2498,10 @@ static bool VkSyncIssue(int s) { return SUCCEEDED(g_vkQ[s]->Issue(D3DISSUE_END))
 static void VkSyncYield() { Sleep(0); }
 
 // DXVK hand-off: submit this frame's side-by-side picture to SteamVR as one Vulkan image (left/right half via bounds).
-// Same sequence as Proton's vrclient for D3D11-on-DXVK games. Returns false (and the caller falls back) if it cannot.
+// Sequence (full frame in vkpath.h): vk_sync marker -> transition -> FlushRenderingCommands -> vk_sync wait (bounded) ->
+// LockSubmissionQueue -> Submit x2 -> ReleaseSubmissionQueue -> transition back. All D3D9 calls (queries included) come
+// before the lock. SubmitExplicitTimingData is not here: it runs after WaitGetPoses in VRAfterPresent, as in Proton.
+// Returns false (and the caller falls back) if it cannot.
 static bool VRSubmitVulkan(IDirect3DDevice9* dev, EVRCompositorError* e0, EVRCompositorError* e1)
 {
     VRPrepareMainTarget(dev);                 // alpha = 1 over the picture, and the main target bound
