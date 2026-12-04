@@ -18,6 +18,9 @@ int main()
     Check(head.Init(exe, LogFn, EVRApplicationType_VRApplication_Other), "OpenVRHead::Init(Other)");
     OpenVRHead::Pose p{};
     Check(head.Poll(0.f, &p) && p.valid, "OpenVRHead::Poll -> valid pose");
+    {   Compositor_FrameTiming ft[4];
+        Check(head.FrameTimings(ft, 4) == 0, "OpenVRHead::FrameTimings as pose reader (no compositor) -> 0"); }
+    Check(head.SubmitExplicitTimingData() == EVRCompositorError_VRCompositorError_RequestFailed, "OpenVRHead::SubmitExplicitTimingData without a compositor -> RequestFailed");
     Check(head.Init(exe, LogFn, EVRApplicationType_VRApplication_Scene) && head.isScene(), "OpenVRHead::Init(Scene) (switch from Other)");
     uint32_t w = 0, h = 0; head.RecommendedSize(&w, &h);
     printf("  size %ux%u, display %.1f Hz, activity %d, adapter %d\n", w, h, head.DisplayFrequency(), head.HmdActivity(), head.AdapterIndex());
@@ -28,15 +31,29 @@ int main()
         printf("  eye %d: l=%.3f r=%.3f t=%.3f b=%.3f eyeToHead=(%.4f %.4f %.4f)\n", eye, l, r, t, b, e2h[0], e2h[1], e2h[2]);
         Check(l < 0 && r > 0 && t < 0 && b > 0 && (eye ? e2h[0] > 0 : e2h[0] < 0), "EyeParams sane");
     }
-    int okFrames = 0, nullErr = 0;
+    Check(head.SubmitExplicitTimingData() == EVRCompositorError_VRCompositorError_RequestFailed, "SubmitExplicitTimingData before explicit timing mode -> RequestFailed");
+    head.SetExplicitTiming(EVRCompositorTimingMode_VRCompositorTimingMode_Explicit_ApplicationPerformsPostPresentHandoff);   // as the DXVK path
+    int okFrames = 0, nullErr = 0, timingOk = 0;
     for (int i = 0; i < 90; ++i) {
         if (head.WaitPoses(&p) == EVRCompositorError_VRCompositorError_None && p.valid) ++okFrames;
+        if (head.SubmitExplicitTimingData() == EVRCompositorError_VRCompositorError_None) ++timingOk;    // WARVR: after every WaitGetPoses
         // No D3D11 device here: the mod's Submit with a null texture must come back as InvalidTexture, not crash.
         if (head.Submit(0, nullptr) == EVRCompositorError_VRCompositorError_InvalidTexture) ++nullErr;
         head.PostPresentHandoff();
     }
     Check(okFrames == 90, "90 x WaitPoses -> None with a valid pose");
     Check(nullErr == 90, "90 x Submit(null) -> InvalidTexture");
+    Check(timingOk == 90, "90 x SubmitExplicitTimingData in explicit timing mode -> None");
+    {
+        static Compositor_FrameTiming ft[256];
+        const uint32_t n = head.FrameTimings(ft, 256);
+        bool ok = n == 89;                                       // the 90th frame is still open
+        for (uint32_t i = 0; i < n; ++i)
+            if (ft[i].m_nFrameIndex != i + 1 || ft[i].m_nSize != sizeof(Compositor_FrameTiming) || ft[i].m_nNumFramePresents < 1) ok = false;
+        printf("  frame timings: %u entries, frames %u..%u\n", n, n ? ft[0].m_nFrameIndex : 0u, n ? ft[n - 1].m_nFrameIndex : 0u);
+        Check(ok, "OpenVRHead::FrameTimings -> 89 finished frames, oldest first, m_nSize set, presents >= 1");
+        Check(head.FrameTimings(ft, 0) == 0 && head.FrameTimings(nullptr, 4) == 0, "OpenVRHead::FrameTimings(n=0 / null) -> 0");
+    }
     Compositor_CumulativeStats st;
     Check(head.Stats(&st) && st.m_nNumFramePresents >= 90 && st.m_nNumFramePresents == 90 + st.m_nNumReprojectedFrames && st.m_nNumDroppedFrames == 89,
           "Stats: presents == frames + reprojected; 89 completed frames without submits counted as dropped (the 90th is still open)");

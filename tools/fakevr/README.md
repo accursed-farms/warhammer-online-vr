@@ -8,6 +8,8 @@ fakevr is a fake OpenVR runtime packaged as a 32-bit `openvr_api.dll`. It is a t
 - paces `WaitGetPoses` like a compositor at a fixed refresh rate (90 Hz by default) and counts missed display slots;
 - hands out a head pose that is either still or slowly sweeping left/right, so camera and culling code gets exercised;
 - checks every `Submit` (texture type, handle, bounds, double submits) and returns the same error codes SteamVR uses;
+- checks the explicit timing order (one `SubmitExplicitTimingData` after each `WaitGetPoses`, before the next `Submit`);
+- answers `GetFrameTimings` from its own frame bookkeeping, so an app's frame-timing log can be exercised;
 - writes frame-time statistics to `fakevr.log` once per second and a summary at shutdown;
 - can save what each eye submitted as BMP files.
 
@@ -50,7 +52,7 @@ fakevr re-reads the file on every `VR_InitInternal`, so you can change it betwee
 ## Reading `fakevr.log`
 
 ```
-[     1.357] stats: app_fps=88.9 submits/s=176.7 cpu_ms avg=0.48 max=19.09 missed=2 no_submit=0 submit_err=0 polls/s=0 | totals frames=89 missed=2 err=0
+[     1.357] stats: app_fps=88.9 submits/s=176.7 cpu_ms avg=0.48 max=19.09 missed=2 no_submit=0 submit_err=0 polls/s=0 | totals frames=89 missed=2 err=0 | explicit timing: calls=88 missing=0 extra=0 not-in-explicit-mode=0
 ```
 
 One line per second while a session runs (timestamps are seconds since the DLL loaded):
@@ -66,6 +68,7 @@ One line per second while a session runs (timestamps are seconds since the DLL l
 - `submit_err`: rejected `Submit` calls. The first 20 are logged one by one with the reason (`submit error 102
   (InvalidTexture): ...`); after that they're only counted.
 - `polls/s`: `GetDeviceToAbsoluteTrackingPose` calls (pose-reader / "Other" mode).
+- `explicit timing:` session totals of the order check, see [Explicit timing order](#explicit-timing-order-submitexplicittimingdata).
 
 Also logged:
 
@@ -81,6 +84,7 @@ At `VR_ShutdownInternal` (or process exit) a summary is written:
 summary: app_frames=301 avg_app_fps=86.83 display_slots=312 missed_slots(reprojected)=11 (3.53%) frames_without_both_eyes(dropped)=0
 summary: submits_ok=602 submit_errors=8 InvalidTexture=4 IndexOutOfRange=1 AlreadySubmitted=1 InvalidBounds=2 dumps=24 dump_failures=0 pose_polls=0
 summary: app_cpu_frame_ms n=300 avg=0.780 p50=0.1 p95=8.8 p99=16.1 max=19.090
+summary: explicit timing: calls=300 missing=0 extra=0 not-in-explicit-mode=0
 ```
 
 `avg_app_fps` is measured over the display slots since the first `WaitGetPoses`, so loading time before VR started
@@ -108,6 +112,42 @@ fakevr fills `Compositor_CumulativeStats` from its own counters (only as many by
 | `m_nPid` | the calling process |
 
 Everything else is 0. These are fakevr's definitions; SteamVR counts some of them differently.
+
+## Explicit timing order (`SubmitExplicitTimingData`)
+
+An app that sets `SetExplicitTimingMode(Explicit_...)` (WARVR's DXVK path does) must call `SubmitExplicitTimingData`
+once per frame, after `WaitGetPoses` and before the frame's first `Submit` (OpenVR's header: "immediately before the
+application's first vkQueueSubmit"). fakevr checks every frame whose `WaitGetPoses` ran in explicit timing mode:
+
+| counter | counts |
+|---|---|
+| `calls` | every `SubmitExplicitTimingData` call |
+| `missing` | frames whose first `Submit` came without a `SubmitExplicitTimingData` since `WaitGetPoses` |
+| `extra` | a second call in the same frame, a call after the frame's `Submit`, or a call before any `WaitGetPoses` in explicit mode |
+| `not-in-explicit-mode` | calls while explicit timing mode is not set; they return `VRCompositorError_RequestFailed` (1), as SteamVR does |
+
+The first 10 problems are logged one by one, for example
+`ORDER: Submit(L) in frame 2 without SubmitExplicitTimingData after WaitGetPoses (explicit timing mode is set)`; after
+that they're only counted. The totals are in every `stats:` line and in the summary. A frame whose `WaitGetPoses` ran
+before the mode was set is not checked (an app sets the mode during its first frame).
+
+## Frame timing (`GetFrameTimings`)
+
+fakevr keeps the newest 128 finished frames (a frame finishes at the next `WaitGetPoses`) and returns them oldest
+first, at most as many as asked for. Each entry has:
+
+| field | fakevr meaning |
+|---|---|
+| `m_nFrameIndex` | the frame's number in the session (1 = the first `WaitGetPoses`) |
+| `m_nNumFramePresents` | display slots the frame stayed on screen: 1, or more when the next frame missed slots |
+| `m_flSystemTimeInSeconds` | the frame's display slot, in seconds since `VR_InitInternal` |
+| `m_flClientFrameIntervalMs` | time from the frame's `WaitGetPoses` call to the next one |
+| `m_nSize` | the caller's value |
+
+Everything else is 0 (no GPU times, no mis-presented or dropped frames, no reprojection flags). The first entry's
+`m_nSize` is both the stride between entries and how many bytes of each entry are written, as in OpenVR's header ("Only
+the first entry's m_nSize needs to be set"). A size smaller than the fields up to `m_flSystemTimeInSeconds` (24 bytes)
+returns 0 entries. `GetFrameTiming` (one frame) is still a stub that returns false.
 
 ## What is implemented
 
@@ -155,10 +195,12 @@ tools/fakevr/build.sh [outdir]          # default outdir: $TMPDIR/fakevr-build (
 This builds `openvr_api.dll` (from `fakevr.cpp` and `fakevr.def`), plus two harnesses:
 
 - `test_client.exe`: loads the DLL the way `src/openvr_head.h` does, checks init and failure paths, both tables,
-  pacing, the `Submit` error paths, `GetCumulativeStats` and the log. It runs 300 frames of D3D11 submits, alternating
+  pacing, the `Submit` error paths, `GetCumulativeStats`, the explicit timing order counters (one session with one
+  frame of each kind of mistake), `GetFrameTimings` and the log. It runs 300 frames of D3D11 submits, alternating
   separate red/blue eye textures with one green|yellow side-by-side texture plus bounds, and checks the pixels in the
   BMP dumps.
-- `head_smoke.exe`: drives the mod's own `OpenVRHead` class against fakevr.
+- `head_smoke.exe`: drives the mod's own `OpenVRHead` class against fakevr, including `SubmitExplicitTimingData` in and
+  out of explicit timing mode and `FrameTimings`.
 
 Both exit 0 only if every check passes. To run them under Wine without touching a real desktop, put the three files
 in one folder and run:

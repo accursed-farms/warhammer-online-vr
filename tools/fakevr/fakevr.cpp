@@ -30,6 +30,7 @@
 #endif
 #include <cmath>
 #include <cstdarg>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -96,6 +97,8 @@ template <class T> struct Seen {
     }
 };
 struct VkKey { uint32_t w, h, fmt, samples; };
+struct FrameRec { uint32_t index, presents; double slotSeconds; float intervalMs; };   // one finished frame, for GetFrameTimings
+const uint32_t kTimingHistory = 128;
 
 struct Session {
     bool inited = false;
@@ -128,6 +131,18 @@ struct Session {
     uint32_t errLogBudget = 20;                           // individual submit errors logged before going quiet
     uint32_t dumps = 0, dumpFails = 0;
     int timingMode = 0; bool timingModeSet = false;
+    // explicit timing order check: after each WaitGetPoses in explicit mode, exactly one SubmitExplicitTimingData before
+    // the next Submit
+    uint64_t tdCalls = 0, tdMissing = 0, tdExtra = 0, tdNotExplicit = 0;
+    bool tdArmed = false;                                 // this frame's WaitGetPoses ran in explicit timing mode
+    uint32_t tdThisFrame = 0;                             // SubmitExplicitTimingData calls since that WaitGetPoses
+    bool tdSubmitted = false;                             // this frame had a Submit already
+    uint32_t orderLogBudget = 10;                         // ORDER lines logged before going quiet
+    // frame timing history (GetFrameTimings)
+    int64_t lastCall = 0;                                 // QPC when WaitGetPoses was last called
+    FrameRec timing[kTimingHistory] = {};
+    uint64_t timingCount = 0;                             // finished frames recorded so far
+    bool timingsLogged = false;
 };
 
 HMODULE g_module = nullptr;
@@ -373,9 +388,11 @@ void MaybeEmitSecond(int64_t now)
     if (!w.start) { w.start = now; return; }
     double dt = (double)(now - w.start) / (double)g_qpcFreq;
     if (dt < 1.0) return;
-    Log("stats: app_fps=%.1f submits/s=%.1f cpu_ms avg=%.2f max=%.2f missed=%u no_submit=%u submit_err=%u polls/s=%.0f | totals frames=%llu missed=%llu err=%llu",
+    Log("stats: app_fps=%.1f submits/s=%.1f cpu_ms avg=%.2f max=%.2f missed=%u no_submit=%u submit_err=%u polls/s=%.0f | totals frames=%llu missed=%llu err=%llu"
+        " | explicit timing: calls=%llu missing=%llu extra=%llu not-in-explicit-mode=%llu",
         w.frames / dt, w.submits / dt, w.cpuN ? w.cpuSum / w.cpuN : 0.0, w.cpuMax, w.missed, w.noSubmit, w.errors, w.polls / dt,
-        (unsigned long long)g_s.frames, (unsigned long long)g_s.missed, (unsigned long long)g_s.submitErr);
+        (unsigned long long)g_s.frames, (unsigned long long)g_s.missed, (unsigned long long)g_s.submitErr,
+        (unsigned long long)g_s.tdCalls, (unsigned long long)g_s.tdMissing, (unsigned long long)g_s.tdExtra, (unsigned long long)g_s.tdNotExplicit);
     std::memset(&w, 0, sizeof(w));
     w.start = now;
 }
@@ -414,6 +431,24 @@ void WriteSummary(const char* why)
     Log("summary: app_cpu_frame_ms n=%u avg=%.3f p50=%.1f p95=%.1f p99=%.1f max=%.3f",
         g_s.cpuN, g_s.cpuN ? g_s.cpuSum / g_s.cpuN : 0.0, g_s.hist.pct(0.50, g_s.cpuN), g_s.hist.pct(0.95, g_s.cpuN),
         g_s.hist.pct(0.99, g_s.cpuN), g_s.cpuMax);
+    Log("summary: explicit timing: calls=%llu missing=%llu extra=%llu not-in-explicit-mode=%llu",
+        (unsigned long long)g_s.tdCalls, (unsigned long long)g_s.tdMissing, (unsigned long long)g_s.tdExtra, (unsigned long long)g_s.tdNotExplicit);
+}
+
+bool ExplicitTiming() { return g_s.timingModeSet && g_s.timingMode != (int)EVRCompositorTimingMode_VRCompositorTimingMode_Implicit; }
+
+// Caller holds the lock. The first few order problems get a line each, then they are only counted.
+void OrderLog(const char* fmt, ...)
+{
+    if (!g_s.orderLogBudget) return;
+    --g_s.orderLogBudget;
+    char buf[512];
+    va_list ap; va_start(ap, fmt);
+    int n = _vsnprintf(buf, sizeof(buf) - 1, fmt, ap);
+    va_end(ap);
+    if (n < 0) n = (int)sizeof(buf) - 1;
+    buf[n] = 0;
+    Log("ORDER: %s%s", buf, g_s.orderLogBudget ? "" : " [further order problems only counted]");
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -828,10 +863,19 @@ EVRCompositorError CT Comp_WaitGetPoses(TrackedDevicePose_t* render, uint32_t nR
             if (slot <= g_s.lastSlot) slot = g_s.lastSlot + 1;                          // never two frames per slot
             int64_t miss = slot - g_s.lastSlot - 1;
             if (miss > 0) { g_s.missed += (uint64_t)miss; g_s.win.missed += (uint32_t)miss; }
+            // The frame that just ended stays on the display until this one's slot.
+            FrameRec& r = g_s.timing[g_s.timingCount % kTimingHistory];
+            r.index = (uint32_t)g_s.frames;
+            r.presents = (uint32_t)(slot - g_s.lastSlot);
+            r.slotSeconds = (double)g_s.lastSlot * g_s.period / (double)g_qpcFreq;
+            r.intervalMs = (float)TicksToMs((double)(now - g_s.lastCall));
+            ++g_s.timingCount;
         }
         g_s.lastSlot = slot;
+        g_s.lastCall = now;
         ++g_s.frames; ++g_s.win.frames;
         g_s.mask = 0;
+        g_s.tdArmed = ExplicitTiming(); g_s.tdThisFrame = 0; g_s.tdSubmitted = false;
         target = g_s.t0 + (int64_t)std::llround((double)slot * g_s.period);
         MaybeEmitSecond(now);
     }
@@ -876,6 +920,13 @@ EVRCompositorError DoSubmit(EVREye eye, Texture_t* tex, UINT arraySlice, VRTextu
     {
         Lock lk;
         frame = g_s.frames;
+        if (g_s.tdArmed && !g_s.tdSubmitted) {
+            g_s.tdSubmitted = true;
+            if (!g_s.tdThisFrame) {
+                ++g_s.tdMissing;
+                OrderLog("Submit(%s) in frame %llu without SubmitExplicitTimingData after WaitGetPoses (explicit timing mode is set)", e ? "R" : "L", (unsigned long long)frame);
+            }
+        }
         if (!g_s.inited) err = EVRCompositorError_VRCompositorError_RequestFailed, _snprintf(why, sizeof(why), "not initialised");
         else if (g_s.type != EVRApplicationType_VRApplication_Scene) err = EVRCompositorError_VRCompositorError_IsNotSceneApplication, _snprintf(why, sizeof(why), "not a scene app");
         else if (e != 0 && e != 1) err = EVRCompositorError_VRCompositorError_IndexOutOfRange, _snprintf(why, sizeof(why), "eye %d", e);
@@ -981,7 +1032,33 @@ bool CT Comp_GetFrameTiming(Compositor_FrameTiming* t, uint32_t)
     if (t && t->m_nSize >= sizeof(uint32_t)) { uint32_t sz = t->m_nSize; std::memset(t, 0, sz < sizeof(*t) ? sz : sizeof(*t)); t->m_nSize = sz; }
     return false;
 }
-uint32_t CT Comp_GetFrameTimings(Compositor_FrameTiming*, uint32_t) { return 0; }
+// The newest finished frames, oldest first. The caller's first m_nSize is the stride and how much of each entry is written.
+uint32_t CT Comp_GetFrameTimings(Compositor_FrameTiming* t, uint32_t n)
+{
+    if (!t || !n) return 0;
+    const uint32_t size = t->m_nSize;
+    Lock lk;
+    uint32_t cnt = 0;
+    if (g_s.inited && size >= (uint32_t)offsetof(Compositor_FrameTiming, m_flSystemTimeInSeconds)) {
+        const uint64_t avail = g_s.timingCount < kTimingHistory ? g_s.timingCount : kTimingHistory;
+        cnt = (uint32_t)(avail < n ? avail : n);
+        unsigned char* base = reinterpret_cast<unsigned char*>(t);
+        for (uint32_t i = 0; i < cnt; ++i) {
+            const FrameRec& r = g_s.timing[(g_s.timingCount - cnt + i) % kTimingHistory];
+            Compositor_FrameTiming f;
+            std::memset(&f, 0, sizeof(f));
+            f.m_nSize = size; f.m_nFrameIndex = r.index; f.m_nNumFramePresents = r.presents;
+            f.m_flSystemTimeInSeconds = r.slotSeconds; f.m_flClientFrameIntervalMs = r.intervalMs;
+            std::memcpy(base + (size_t)i * size, &f, size < sizeof(f) ? size : sizeof(f));
+        }
+    }
+    if (!g_s.timingsLogged) {
+        g_s.timingsLogged = true;
+        Log("compositor: GetFrameTimings(n=%u, m_nSize=%u) -> %u entries (first call; fakevr fills frame index, presents and client frame interval, GPU times 0)",
+            n, size, cnt);
+    }
+    return cnt;
+}
 float CT Comp_GetFrameTimeRemaining()
 {
     Lock lk;
@@ -1004,7 +1081,25 @@ uint32_t CT Comp_GetLastFrameRenderer() { return g_s.frames ? GetCurrentProcessI
 EVRCompositorError CT Comp_GetMirrorTextureD3D11(EVREye, void*, void** srv) { if (srv) *srv = nullptr; return EVRCompositorError_VRCompositorError_RequestFailed; }
 uint32_t CT Comp_GetVulkanInstanceExtensionsRequired(char* buf, uint32_t n) { if (buf && n) buf[0] = 0; return 1; }
 uint32_t CT Comp_GetVulkanDeviceExtensionsRequired(VkPhysicalDevice_T*, char* buf, uint32_t n) { if (buf && n) buf[0] = 0; return 1; }
-EVRCompositorError CT Comp_SubmitExplicitTimingData() { return EVRCompositorError_VRCompositorError_None; }
+// SteamVR returns RequestFailed outside explicit timing mode. In it, fakevr checks the order: once per frame, after
+// WaitGetPoses and before the frame's first Submit.
+EVRCompositorError CT Comp_SubmitExplicitTimingData()
+{
+    Lock lk;
+    ++g_s.tdCalls;
+    if (!g_s.inited || !ExplicitTiming()) {
+        ++g_s.tdNotExplicit;
+        OrderLog("SubmitExplicitTimingData without explicit timing mode -> RequestFailed");
+        return EVRCompositorError_VRCompositorError_RequestFailed;
+    }
+    if (!g_s.tdArmed || g_s.tdThisFrame || g_s.tdSubmitted) {
+        ++g_s.tdExtra;
+        OrderLog("extra SubmitExplicitTimingData in frame %llu (%s)", (unsigned long long)g_s.frames,
+                 !g_s.tdArmed ? "no WaitGetPoses in explicit timing mode before it" : (g_s.tdSubmitted ? "after the frame's Submit" : "second call since WaitGetPoses"));
+    }
+    ++g_s.tdThisFrame;
+    return EVRCompositorError_VRCompositorError_None;
+}
 void CT Comp_SetExplicitTimingMode(EVRCompositorTimingMode m)
 {
     Lock lk;
